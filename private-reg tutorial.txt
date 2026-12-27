@@ -1,12 +1,38 @@
-machine A private registry
+# Private Docker Registry Setup & Kubernetes Integration
 
-vagrant@privatereg:~$ mkdir -p ~/private-registry/{auth,data}
-vagrant@privatereg:~$ cd ~/private-registry
-vagrant@privatereg:~/private-registry$ ls
-auth  data
-vagrant@privatereg:~/private-registry$ docker run --entrypoint htpasswd httpd:2.4 -Bbn admin admin123 > auth/htpasswd
-vagrant@privatereg:~/private-registry$ vim docker-compose.yml
- services:
+This guide walks through deploying a private Docker Registry (with basic `htpasswd` authentication) on a dedicated VM (`privatereg` at `192.168.56.23`) and configuring a Kubernetes cluster using **CRI-O** to pull images from it.
+
+---
+
+## Lab Overview
+
+| Machine | Hostname | IP Address | Role |
+| :--- | :--- | :--- | :--- |
+| **Machine A** | `privatereg` | `192.168.56.23` | Private Docker Registry (`port 5001`) |
+| **Machine B** | `master01` / `worker02` | `192.168.56.20` (control plane) | Kubernetes cluster using CRI-O |
+
+---
+
+## Machine A: Private Registry Setup (`privatereg`)
+
+### 1. Create Directories & Generate Authentication Credentials
+
+Create the working directories and generate an `htpasswd` file using the `httpd:2.4` container:
+
+```bash
+mkdir -p ~/private-registry/{auth,data}
+cd ~/private-registry
+ls
+
+docker run --entrypoint htpasswd httpd:2.4 -Bbn admin admin123 > auth/htpasswd
+```
+
+### 2. Create `docker-compose.yml`
+
+Create `~/private-registry/docker-compose.yml`:
+
+```yaml
+services:
   registry:
     image: registry:2
     restart: always
@@ -23,54 +49,77 @@ vagrant@privatereg:~/private-registry$ vim docker-compose.yml
       - ./registry_data:/var/lib/registry
       - ./auth:/auth
       # - ./certs:/certs
+```
 
+### 3. Start the Registry & Verify
 
-vagrant@privatereg:~/private-registry$ docker compose up -d
-vagrant@privatereg:~/private-registry$ curl -u admin:admin123 http://localhost:5001/v2/
+```bash
+docker compose up -d
+curl -u admin:admin123 http://localhost:5001/v2/
+```
+
+Expected output:
+
+```json
 {}
+```
 
-Step 1: Configure Docker Daemon on privatereg
-On your privatereg VM, open (or create) the /etc/docker/daemon.json file:
+### 4. Configure Docker Daemon for Insecure Registry
 
-Bash
+Open or create `/etc/docker/daemon.json` on `privatereg`:
+
+```bash
 sudo nano /etc/docker/daemon.json
-Add your registry IP under the insecure-registries key:
+```
 
-JSON
+Add the registry IP and port under `insecure-registries`:
+
+```json
 {
   "insecure-registries": ["192.168.56.23:5001"]
 }
-Save and exit (Ctrl+O, Enter, Ctrl+X).
+```
 
-Step 2: Restart Docker Daemon
-Restart the Docker service so it picks up the change:
+Save and exit (`Ctrl+O`, `Enter`, `Ctrl+X`), then restart Docker:
 
-Bash
+```bash
 sudo systemctl restart docker
-Step 3: Login and Push Again
-Now run the login and push commands again:
+```
 
-Bash
-# 1. Login to your registry
+### 5. Login, Tag, and Push a Test Image
+
+```bash
+# 1. Login to your private registry
 docker login 192.168.56.23:5001 -u admin -p admin123
 
 # 2. Pull, tag, and push busybox
 docker pull busybox:latest
 docker tag busybox:latest 192.168.56.23:5001/my-busybox:v1
 docker push 192.168.56.23:5001/my-busybox:v1
+```
 
+---
 
+## Machine B: Kubernetes Cluster Integration
 
+### 1. Create the Registry Secret (`master01`)
 
-machine B cluster
+Create a `docker-registry` secret so Kubernetes can authenticate when pulling images:
 
+```bash
 kubectl create secret docker-registry private-registry-secret \
   --docker-server=192.168.56.23:5001 \
   --docker-username=admin \
   --docker-password=admin123 \
   --docker-email=admin@example.local
-  
-# 1. Create the config file
+```
+
+### 2. Configure CRI-O for Insecure Registry (`worker02` / Worker Nodes)
+
+Run the following on the worker node(s) where pods will be scheduled:
+
+```bash
+# 1. Create the CRI-O registry configuration file
 sudo mkdir -p /etc/containers/registries.conf.d/
 sudo tee /etc/containers/registries.conf.d/private-registry.conf <<'EOF'
 [[registry]]
@@ -78,6 +127,38 @@ location = "192.168.56.23:5001"
 insecure = true
 EOF
 
+# 2. Restart CRI-O
+sudo systemctl restart crio
+```
+
+### 3. Test Pulling from the Private Registry (`master01`)
+
+Deploy a test pod referencing the private image and `imagePullSecrets`:
+
+```bash
+kubectl run registry-test \
+  --image=192.168.56.23:5001/my-busybox:v1 \
+  --overrides='{
+    "spec": {
+      "imagePullSecrets": [{"name": "private-registry-secret"}],
+      "command": ["sh", "-c", "echo Hello from private registry! && sleep 3600"]
+    }
+  }'
+```
+
+Verify the pod status and clean up:
+
+```bash
+kubectl get pod registry-test
+kubectl describe pod registry-test
+kubectl delete pod registry-test
+```
+
+---
+
+## Security Note
+
+> This lab uses **HTTP (insecure registry)** and sample credentials (`admin` / `admin123`). For production environments, enable TLS certificates in `docker-compose.yml`, remove `insecure = true` from CRI-O/Docker configs, and avoid committing real credentials to version control.
 # 2. Restart CRI-O on worker02
 sudo systemctl restart crio
 
